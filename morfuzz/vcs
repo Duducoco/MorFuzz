@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+real_vcs=${MORFUZZ_REAL_VCS:?Set MORFUZZ_REAL_VCS to the VCS executable}
+adapter=${MORFUZZ_ADAPTER:?Set MORFUZZ_ADAPTER to the DUT adapter}
+bridge=${MORFUZZ_BRIDGE:-}
+bridge_object=${MORFUZZ_BRIDGE_OBJ:-}
+shared_lib=${MORFUZZ_SHARED_LIB:-}
+[[ -n $bridge || -n $bridge_object || -n $shared_lib ]] || {
+    echo "Set MORFUZZ_BRIDGE or MORFUZZ_BRIDGE_OBJ to the DPI bridge" >&2
+    exit 1
+}
+includes=${MORFUZZ_INCLUDE:?Set MORFUZZ_INCLUDE to the MorFuzz include directory}
+library_list=${MORFUZZ_LIBS:-}
+
+args=()
+cflags=""
+ldflags=""
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        -CFLAGS)
+            cflags+=" $2"
+            shift 2
+            ;;
+        -LDFLAGS)
+            ldflags+=" $2"
+            shift 2
+            ;;
+        *)
+            args+=("$1")
+            shift
+            ;;
+    esac
+done
+
+if [[ -n $shared_lib ]]; then
+    shared_dir=$(cd -- "$(dirname -- "$shared_lib")" && pwd)
+    shared_name=$(basename -- "$shared_lib" .so)
+    shared_name=${shared_name#lib}
+    ldflags+=" -L$shared_dir -l$shared_name -Wl,-rpath,$shared_dir"
+elif [[ -n $bridge_object ]]; then
+    ldflags+=" $bridge_object"
+else
+    args+=("$bridge")
+    cflags+=" -std=c++17 -I$includes/cosim -I$includes/fesvr -I$includes/riscv -I$includes/softfloat"
+fi
+ldflags+=" -ldl -pthread"
+read -r -a libraries <<< "$library_list"
+if [[ -n $shared_lib ]]; then
+    libraries=()
+fi
+
+exec "$real_vcs" "${args[@]}" -CFLAGS "$cflags" -LDFLAGS "$ldflags" \
+    "$adapter" "${libraries[@]}"

@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+set -euo pipefail
+exec "$PRECOV_REAL_VCS" "$@" "$PRECOV_MONITOR" "$PRECOV_BIND"
