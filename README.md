@@ -74,20 +74,6 @@ To test the basic functionality of MorFuzz, you can run the following command:
 
 And if the test passes, you can find the `*** PASSED ***` message.
 
-## PreCov-Lab fixed-test regression
-
-From the PreCov-Lab root, run the four workspace DUTs using their existing VCS builds and fixed assembly fixtures.
-
-```bash
-bash baselines/MorFuzz/scripts/precov-smoke.sh all
-```
-
-Select a single DUT with `rocket`, `e603`, `c910`, or `VexRiscv`. The entry point reads the workspace builds and fixtures from `dv/out/builds` and `dv/out/coverage/training-corpus/tests`. Set `PRECOV_BUILDS` or `PRECOV_CORPUS` to use another build or corpus directory. Rocket uses `test-env` from its source build by default. C910 uses its bundled toolchain if `TOOL_EXTENSION` does not point to a directory.
-
-Each test runs against a private copy of the simulation build. The default output is a fresh directory under `baselines/MorFuzz/build`, with `program.S`, `program.elf`, `run.log`, `hits.bin`, and the matching VCS point table for each DUT. A second argument selects a new output directory. A passing result requires both the DUT's existing pass check and a bitmap that matches its point table.
-
-Run the original MorFuzz Rocket co-simulation with the bundled fixed ELF on Rocky Linux 9.8 using `bash baselines/MorFuzz/scripts/precov-reference-smoke.sh`. This script uses the Zenodo artifact extracted under `morfuzz_bin`, or the extracted directory specified by `MORFUZZ_PRERELEASE`. It compiles the C++ bridge with the legacy libstdc++ ABI used by the prebuilt reference libraries and omits FSDB. The script writes the build and simulation log to a fresh directory under `build/precov-reference.*`.
-
 ## PreCov-Lab fixed-program co-simulation
 
 After extracting the Zenodo libraries, run this command from the PreCov-Lab root.

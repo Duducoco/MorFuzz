@@ -3,4 +3,7 @@ tmp/
 build/
 output/
 morfuzz_bin/
+morfuzz/razzle-legacy/vendor/
+__pycache__/
+*.py[cod]
 *-log.txt

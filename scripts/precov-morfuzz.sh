@@ -25,15 +25,19 @@ bridge=$artifact/morfuzz/bridge.cc
 bridge_obj=$build_root/bridge.o
 shared_lib=$build_root/libmorfuzzref.so
 feedback_tool=$artifact/scripts/coverage-feedback.py
+receipts=$workspace/dv/convergence/receipt.py
 static_libs="$library/libcosim.a $library/libriscv.a $library/libdisasm.a $library/libsoftfloat.a $library/libfesvr.a $library/libfdt.a"
 
-export SNPSLMD_LICENSE_FILE=${SNPSLMD_LICENSE_FILE:-27000@localhost.localdomain}
-export VCS_HOME=${VCS_HOME:-$artifact/morfuzz/vcs-home}
-export LD_LIBRARY_PATH=$VCS_HOME/linux64/lib:/home/apps/eda/synopsys/vcs/V-2023.12-SP1/compat/rocky9/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
-export MORFUZZ_REAL_VCS=${MORFUZZ_REAL_VCS:-$VCS_HOME/bin/vcs}
-export MORFUZZ_INCLUDE=$includes
-export VCS=$artifact/morfuzz/vcs
-export PATH=$artifact/morfuzz:$PATH
+if [[ -z ${VCS_HOME:-} ]] && command -v vcs >/dev/null 2>&1; then
+    vcs_bin=$(realpath -e -- "$(command -v vcs)")
+    export VCS_HOME=${vcs_bin%/bin/vcs}
+fi
+if [[ -n ${VCS_HOME:-} ]]; then
+    for compat_dir in "$VCS_HOME/linux64/lib" "$VCS_HOME"/compat/*/lib64; do
+        [[ -d $compat_dir ]] && LD_LIBRARY_PATH="${compat_dir}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    done
+    export LD_LIBRARY_PATH
+fi
 export PYTHONDONTWRITEBYTECODE=1
 
 build_bridge() {
@@ -78,36 +82,43 @@ build_one() {
     case "$dut" in
         genfull)
             build_bridge
-            MORFUZZ_ADAPTER=$artifact/morfuzz/genfull.sv \
-            MORFUZZ_BRIDGE_OBJ=$bridge_obj MORFUZZ_LIBS=$static_libs \
+            GENFULL_RTL=${GENFULL_RTL:-$workspace/dv/out/builds/VexRiscv/rtl/VexRiscv.v} \
+            PRECOV_EXTRA_VCS_FILES="$artifact/morfuzz/genfull.sv $static_libs" \
+            PRECOV_EXTRA_VCS_LDFLAGS="$bridge_obj -ldl -pthread" \
                 bash "$workspace/dv/vcs/VexRiscv/run.sh" build "$out"
             ;;
         rocket)
             build_shared_library
-            local spike_root=${SPIKE_ROOT:-}
-            if [[ -z $spike_root ]]; then
-                spike_root=$(dirname -- "$(dirname -- "$(command -v spike)")")
-            fi
+            shared_dir=$(dirname -- "$shared_lib")
             ROCKET_TEST_ENV=${ROCKET_TEST_ENV:-$workspace/dv/out/builds/rocket/test-env} \
             ROCKET_VCS_RTL=${ROCKET_VCS_RTL:-$workspace/dv/out/builds/rocket/rtl} \
-            SPIKE_ROOT=$spike_root \
-            MORFUZZ_ADAPTER=$artifact/morfuzz/rocket.sv \
-            MORFUZZ_SHARED_LIB=$shared_lib MORFUZZ_LIBS= \
+            PRECOV_EXTRA_VCS_FILES="$artifact/morfuzz/rocket.sv" \
+            PRECOV_EXTRA_VCS_LDFLAGS="-L$shared_dir -lmorfuzzref -Wl,-rpath,$shared_dir -ldl -pthread" \
                 bash "$workspace/dv/vcs/rocket/run.sh" build "$out"
             ;;
         e603)
             build_bridge
-            MORFUZZ_ADAPTER=$artifact/morfuzz/e603.sv \
-            MORFUZZ_BRIDGE_OBJ=$bridge_obj MORFUZZ_LIBS=$static_libs \
+            PRECOV_EXTRA_VCS_FILES="$artifact/morfuzz/e603.sv $static_libs" \
+            PRECOV_EXTRA_VCS_LDFLAGS="$bridge_obj -ldl -pthread" \
                 bash "$workspace/dv/vcs/e603/run.sh" build "$out"
             ;;
         c910)
             build_bridge
-            MORFUZZ_ADAPTER=$artifact/morfuzz/c910.sv \
-            MORFUZZ_BRIDGE_OBJ=$bridge_obj MORFUZZ_LIBS=$static_libs \
+            PRECOV_EXTRA_VCS_FILES="$artifact/morfuzz/c910.sv $static_libs" \
+            PRECOV_EXTRA_VCS_LDFLAGS="$bridge_obj -ldl -pthread" \
                 bash "$workspace/dv/vcs/c910/run.sh" build "$out"
             ;;
     esac
+}
+
+timed_simv() {
+    local output=$1
+    shift
+    if [[ -n ${PRECOV_CONVERGENCE_RUN:-} ]]; then
+        python3 "$receipts" measure "$output" "$@"
+    else
+        timeout --kill-after=10s "${MORFUZZ_ROUND_TIMEOUT:-180}s" "$@"
+    fi
 }
 
 run_genfull() {
@@ -129,14 +140,16 @@ run_genfull() {
         touch "$template_dir/ready"
     fi
     cp -a -- "$program" "$output/program"
+    printf '%s\n' "$seed" > "$output/template-seed"
     local elf=$program/fuzz_0
     elf=$output/program/fuzz_0
     local start end
     start=$(nm -P "$elf" | awk '$1 == "_fuzz_main_loop_entry" { print $3 }')
     end=$(nm -P "$elf" | awk '$1 == "_fuzz_main_loop_exit" { print $3 }')
+    local sim_status=0
     (
         cd -- "$output"
-        timeout --kill-after=10s "${MORFUZZ_ROUND_TIMEOUT:-180}s" \
+        timed_simv "$output" \
             "$build_root/genfull/simv" -cm line+branch+cond+tgl+fsm \
             -cm_dir "$build_root/genfull/coverage.vdb" -cm_name "$test_name" \
             -cm_log /dev/null +image=program/program.mem +max_cycles=200000 \
@@ -145,9 +158,13 @@ run_genfull() {
             +morfuzz_strict_memory=1 \
             "+morfuzz_payload_start=$start" "+morfuzz_payload_end=$end" \
             +morfuzz_elf_start=80000000 +morfuzz_elf_end=80010000 \
-            +morfuzz_mutate=1 +morfuzz_max_payload_insns=2000 \
+            "+morfuzz_mutate=$mutate" "+morfuzz_max_payload_insns=${MORFUZZ_MAX_INSNS:-2000}" \
             "+morfuzz_seed=$mutation_seed" > run.log 2>&1
-    )
+    ) || sim_status=$?
+    if (( sim_status != 0 )); then
+        printf 'FAILED simv exit=%s\n' "$sim_status" > "$output/result"
+        return
+    fi
     python3 "$workspace/openc910/smart_run/vcs_coverage/index.py" capture \
         "$build_root/genfull/points.xz" "$build_root/genfull/coverage.vdb" \
         "$test_name" "$output/hits.bin"
@@ -191,7 +208,7 @@ run_rocket() (
     local sim_status=0
     (
         cd -- "$output"
-        PRECOV_ROCKET_IMAGE_WORDS=$words timeout --kill-after=10s "${MORFUZZ_ROUND_TIMEOUT:-180}s" \
+        PRECOV_ROCKET_IMAGE_WORDS=$words timed_simv "$output" \
             "$build/simv" +permissive -cm line+branch+cond+tgl+fsm \
             -cm_dir "$build/coverage.vdb" -cm_name "$test_name" -cm_log /dev/null \
             +vcs+initreg+0 +ntb_random_seed=1 +rocket_image=program.mem \
@@ -216,7 +233,8 @@ run_rocket() (
 
 make_seed() {
     local kind=$1 base_seed_id=$2 template_id=$3
-    python3 - "$kind" "$base_seed_id" "$template_id" <<'PY'
+    local offset=${MORFUZZ_TEMPLATE_OFFSET:-0}
+    python3 - "$kind" "$((base_seed_id + offset))" "$((template_id + offset))" <<'PY'
 import random
 import sys
 kind = sys.argv[1]
@@ -279,13 +297,15 @@ run_e603() {
         touch "$template_dir/ready"
     fi
     cp -a -- "$program" "$output/program"
+    printf '%s\n' "$seed" > "$output/template-seed"
     elf=$program/fuzz_0
     start=$(nm -P "$elf" | awk '$1 == "_fuzz_main_loop_entry" { print $3 }')
     end=$(nm -P "$elf" | awk '$1 == "_fuzz_main_loop_exit" { print $3 }')
     elf_start=$(nm -P "$elf" | awk '$1 == "_start" { print $3 }')
+    local sim_status=0
     (
         cd -- "$output"
-        timeout --kill-after=10s "${MORFUZZ_ROUND_TIMEOUT:-180}s" \
+        timed_simv "$output" \
             "$build_root/e603/simv" -cm line+branch+cond+tgl+fsm \
             -cm_dir "$build_root/e603/coverage.vdb" -cm_name "$test_name" \
             -cm_log /dev/null +TESTCASE="$elf" +timeout=50000000 \
@@ -296,7 +316,11 @@ run_e603() {
             "+morfuzz_mutate=$mutate" "+morfuzz_max_payload_insns=$max_insns" \
             "+morfuzz_check_write=${MORFUZZ_CHECK_WRITE:-0}" \
             "+morfuzz_seed=$mutation_seed" "${extra_args[@]}" > run.log 2>&1
-    ) || true
+    ) || sim_status=$?
+    if (( sim_status != 0 )); then
+        printf 'FAILED simv exit=%s\n' "$sim_status" > "$output/result"
+        return
+    fi
     local e603_index=$workspace/e603_hbird/vsim/vcs_coverage/index.py
     if [[ ! -s $build_root/e603/points.xz ]]; then
         python3 "$e603_index" index "$build_root/e603/coverage.vdb" \
@@ -332,6 +356,7 @@ run_c910() {
         touch "$template_dir/ready"
     fi
     cp -a -- "$program" "$output/program"
+    printf '%s\n' "$seed" > "$output/template-seed"
     elf=$program/fuzz_0
     "$tool/riscv64-unknown-elf-objcopy" -O srec -j .text -j .rodata \
         "$elf" "$output/inst.hex"
@@ -344,10 +369,11 @@ run_c910() {
     start=$(nm -P "$elf" | awk '$1 == "_fuzz_main_loop_entry" { print $3 }')
     end=$(nm -P "$elf" | awk '$1 == "_fuzz_main_loop_exit" { print $3 }')
     elf_start=$(nm -P "$elf" | awk '$1 == "_start" { print $3 }')
+    local sim_status=0
     (
         cd -- "$output"
         rm -f run_case.report
-        timeout --kill-after=10s "${MORFUZZ_ROUND_TIMEOUT:-180}s" \
+        timed_simv "$output" \
             "$build_root/c910/simv" -cm line+branch+cond+tgl+fsm \
             -cm_dir "$build_root/c910/coverage.vdb" -cm_name "$test_name" \
             -cm_log /dev/null \
@@ -358,7 +384,11 @@ run_c910() {
             "+morfuzz_elf_start=$elf_start" "+morfuzz_elf_end=$end" \
             "+morfuzz_mutate=$mutate" "+morfuzz_max_payload_insns=$max_insns" \
             "+morfuzz_seed=$mutation_seed" "${extra_args[@]}" > run.log 2>&1
-    ) || true
+    ) || sim_status=$?
+    if (( sim_status != 0 )); then
+        printf 'FAILED simv exit=%s\n' "$sim_status" > "$output/result"
+        return
+    fi
     python3 "$dut/smart_run/vcs_coverage/index.py" capture \
         "$build_root/c910/points.xz" "$build_root/c910/coverage.vdb" \
         "$test_name" "$output/hits.bin"
@@ -371,13 +401,33 @@ for dut in "${targets[@]}"; do
     build_one "$dut"
 done
 
-mkdir -p -- "$build_root/results"
-summary=$build_root/results/$(date +%Y%m%d-%H%M%S)
+summary=${MORFUZZ_RUN_OUTPUT:-$build_root/results/$(date +%Y%m%d-%H%M%S)}
 mkdir -p -- "$summary"
+summary=$(realpath -e -- "$summary")
 campaign_id=$(date +%Y%m%d%H%M%S%N)
 mutation_seed_base=${MORFUZZ_SEED_BASE:-$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')}
-printf 'dut\tround\ttemplate\tmutation_seed\tnew_coverage\ttotal_coverage\tfinding\tbudget_before_feedback\tbudget_after_feedback\tdecision\n' \
-    > "$summary/coverage-feedback.tsv"
+if [[ -n ${PRECOV_CONVERGENCE_RUN:-} ]]; then
+    [[ $target != all && ${PRECOV_CONVERGENCE:-0} == 1 ]]
+    dut_id=$target
+    [[ $target != genfull ]] || dut_id=VexRiscv
+    if [[ $target == e603 && ! -s $build_root/e603/points.xz ]]; then
+        warmup=$summary/.layout-warmup
+        mkdir -- "$warmup"
+        test_name=layout_$campaign_id mutation_seed=$mutation_seed_base PRECOV_CONVERGENCE_RUN= \
+            run_e603 0 "$warmup" 0 "$warmup/template" 0
+    fi
+    python3 "$workspace/dv/convergence/layout.py" "${PRECOV_CONVERGENCE_ROOT:?}" morfuzz \
+        "$build_root/$target/points.xz" "$PRECOV_CONVERGENCE_RUN" --dut "$dut_id"
+    python3 "$receipts" clock "$PRECOV_CONVERGENCE_RUN"
+fi
+feedback_log=$summary/coverage-feedback.tsv
+feedback_header=$'dut\tround\ttemplate\tmutation_seed\tnew_coverage\ttotal_coverage\tfinding\tbudget_before_feedback\tbudget_after_feedback\tdecision'
+if [[ ${MORFUZZ_RESUME:-0} == 1 ]]; then
+    [[ -s $feedback_log ]] || { printf 'Cannot resume without %s\n' "$feedback_log" >&2; exit 2; }
+else
+    [[ ! -e $feedback_log ]] || { printf 'Existing feedback log; set MORFUZZ_RESUME=1 to continue: %s\n' "$feedback_log" >&2; exit 2; }
+    printf '%s\n' "$feedback_header" > "$feedback_log"
+fi
 status=0
 for dut in "${targets[@]}"; do
     template_id=0
@@ -386,18 +436,109 @@ for dut in "${targets[@]}"; do
     left_round=5
     elf_cov=0
     prev_elf_cov=0
-    for ((round = 1; round <= rounds; round++)); do
+    first_round=1
+    if [[ ${MORFUZZ_RESUME:-0} == 1 ]]; then
+        state=$(python3 - "$feedback_log" "$dut" "$rounds" "${MORFUZZ_FRESH_TEMPLATE_EACH_ROUND:-0}" "${MORFUZZ_SEED_BASE:-}" <<'PY'
+import csv
+import sys
+
+path, dut, target_rounds, fresh_templates, requested_seed_base = sys.argv[1:]
+target_rounds = int(target_rounds)
+fresh_templates = fresh_templates == "1"
+with open(path, newline="") as stream:
+    rows = [row for row in csv.DictReader(stream, delimiter="\t") if row["dut"] == dut]
+if not rows:
+    raise SystemExit(f"No completed rounds for {dut} in {path}")
+
+template_id = base_seed_id = round_current = elf_cov = prev_elf_cov = 0
+left_round = 5
+seed_base = None
+for expected_round, row in enumerate(rows, 1):
+    round_number = int(row["round"])
+    if round_number != expected_round:
+        raise SystemExit(f"Non-contiguous MorFuzz feedback rounds for {dut}: expected {expected_round}, got {round_number}")
+    used_template = int(row["template"])
+    mutation_seed = int(row["mutation_seed"])
+    if seed_base is None:
+        seed_base = mutation_seed - round_number
+    if mutation_seed != seed_base + round_number:
+        raise SystemExit(f"MorFuzz mutation seed discontinuity at {dut} round {round_number}")
+    if fresh_templates:
+        template_id = round_number - 1
+        base_seed_id = template_id
+        round_current = 0
+        left_round = 5
+        elf_cov = 0
+    if used_template != template_id:
+        raise SystemExit(f"MorFuzz template state mismatch at {dut} round {round_number}: expected {template_id}, got {used_template}")
+    if int(row["budget_before_feedback"]) != left_round:
+        raise SystemExit(f"MorFuzz feedback budget mismatch at {dut} round {round_number}")
+    new_coverage = int(row["new_coverage"])
+    total_coverage = int(row["total_coverage"])
+    elf_cov += new_coverage
+    if total_coverage < 1_000_000:
+        if new_coverage < 100:
+            left_round -= 2
+        elif new_coverage < 500:
+            left_round -= 1
+        elif new_coverage >= 1000:
+            left_round += new_coverage // 1000
+    else:
+        left_round += new_coverage // 1000
+        if prev_elf_cov < 100 and new_coverage > 0:
+            left_round += 1
+    if left_round != int(row["budget_after_feedback"]):
+        raise SystemExit(f"MorFuzz feedback transition mismatch at {dut} round {round_number}")
+    decision = row["decision"]
+    if decision == "reuse":
+        round_current += 1
+        left_round -= 1
+    elif decision in ("replace", "replace_after_failure"):
+        template_id += 1
+        if round_current <= 10:
+            base_seed_id = template_id
+        prev_elf_cov = elf_cov
+        elf_cov = 0
+        round_current = 0
+        left_round = 5
+    elif decision == "fresh_template_next":
+        template_id = used_template + 1
+        base_seed_id = template_id
+        round_current = 0
+        left_round = 5
+        elf_cov = 0
+    else:
+        raise SystemExit(f"Unknown MorFuzz feedback decision at {dut} round {round_number}: {decision}")
+
+if len(rows) >= target_rounds:
+    raise SystemExit(f"MorFuzz {dut} already has {len(rows)} completed rounds (target {target_rounds})")
+if requested_seed_base and int(requested_seed_base) != seed_base:
+    raise SystemExit(f"MORFUZZ_SEED_BASE={requested_seed_base} does not match saved base {seed_base}")
+print("\t".join(map(str, (len(rows) + 1, seed_base, template_id, base_seed_id,
+                           round_current, left_round, elf_cov, prev_elf_cov))))
+PY
+) || exit 2
+        IFS=$'\t' read -r first_round mutation_seed_base template_id base_seed_id round_current left_round elf_cov prev_elf_cov <<< "$state"
+    fi
+    for ((round = first_round; round <= rounds; round++)); do
         if [[ ( $dut == c910 || $dut == rocket ) && ${MORFUZZ_FRESH_TEMPLATE_EACH_ROUND:-0} == 1 ]]; then
             template_id=$((round - 1))
             base_seed_id=$template_id
         fi
         output=$summary/$dut-$round
+        if [[ -e $output ]]; then
+            output=$summary/$dut-$round-retry-$(date +%Y%m%d%H%M%S%N)
+        fi
         used_template_id=$template_id
         template_dir=$summary/templates/$dut/template-$used_template_id
         test_name=mf${campaign_id}_${dut}_${round}
         mutation_seed=$((mutation_seed_base + round))
         budget_before=$left_round
         mkdir -p -- "$output"
+        if [[ -n ${PRECOV_CONVERGENCE_RUN:-} ]]; then
+            receipt=$(python3 "$workspace/dv/convergence/receipt.py" start "$PRECOV_CONVERGENCE_RUN" \
+                "$output" "round-$round" "$mutation_seed")
+        fi
         case "$dut" in
             genfull) run_genfull "$round" "$output" "$template_id" "$template_dir" "$base_seed_id" ;;
             rocket) run_rocket "$output" "$template_id" "$template_dir" "$base_seed_id" ;;
@@ -405,6 +546,18 @@ for dut in "${targets[@]}"; do
             c910) run_c910 "$round" "$output" "$template_id" "$template_dir" "$base_seed_id" ;;
         esac
         result=$(sed 's/\x1b\[[0-9;]*m//g' "$output/result" 2>/dev/null | tr '\n' ' ')
+        if [[ -n ${PRECOV_CONVERGENCE_RUN:-} ]]; then
+            measured_status=failed
+            measured_bitmap=()
+            if [[ -s $output/hits.bin ]]; then
+                measured_bitmap=("$output/hits.bin")
+                if [[ $result =~ MORFUZZ\ DONE|GENFULL\ PASS|\*\*\*\ PASSED|TEST_PASS|TEST\ PASS ]] &&
+                    [[ ! $result =~ MISMATCH|SYNC\ ERROR|EXPECT\ ERROR|WRITEBACK\ ERROR|FAILED|TEST_FAIL|TEST\ FAIL|TIMEOUT|Time\ Out|check\ board|WDATA ]]; then
+                    measured_status=passed
+                fi
+            fi
+            python3 "$workspace/dv/convergence/receipt.py" finish "$receipt" "$output" "$measured_status" "${measured_bitmap[@]}"
+        fi
         if [[ -z $result ]]; then
             printf '%-8s round %-3d NO RESULT\n' "$dut" "$round"
             status=1
@@ -486,7 +639,7 @@ for dut in "${targets[@]}"; do
                 "$mutation_seed" \
                 "$new_coverage" "$total_coverage" "$finding" \
                 "$budget_before" "$budget_after" "$decision" \
-                >> "$summary/coverage-feedback.tsv"
+                >> "$feedback_log"
             printf '%-8s round %-3d template=%-3d new=%-5d total=%-5d budget=%-4d->%-4d next=%s\n' \
                 "$dut" "$round" "$used_template_id" \
                 "$new_coverage" "$total_coverage" \

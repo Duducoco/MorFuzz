@@ -1,44 +1,25 @@
 #!/usr/bin/env python3
 import argparse
-import lzma
-import struct
 from pathlib import Path
+import sys
 
-
-HEADER = struct.Struct(">8s32sQ")
-
-
-def read_bitmap(path):
-    with lzma.open(path, "rb") as stream:
-        header = stream.read(HEADER.size)
-        if len(header) != HEADER.size:
-            raise ValueError(f"truncated bitmap header: {path}")
-        magic, build_id, bit_count = HEADER.unpack(header)
-        payload = stream.read((bit_count + 7) // 8 + 1)
-    width = (bit_count + 7) // 8
-    if len(payload) != width:
-        raise ValueError(f"invalid bitmap payload: {path}")
-    value = int.from_bytes(payload, "big")
-    if value.bit_length() > bit_count:
-        raise ValueError(f"bitmap has bits outside point table: {path}")
-    return magic, build_id, bit_count, value
+_WORKSPACE = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(_WORKSPACE / "dv/vcs"))
+from codec import read_raw_bitmap, write_raw_bitmap  # noqa: E402
 
 
 def update(args):
-    magic, build_id, bit_count, current = read_bitmap(args.hits)
+    (build_id, bit_count), current = read_raw_bitmap(args.hits)
     if args.state.exists():
-        old_magic, old_build_id, old_count, covered = read_bitmap(args.state)
-        if (magic, build_id, bit_count) != (old_magic, old_build_id, old_count):
+        (old_build_id, old_count), covered = read_raw_bitmap(args.state)
+        if (build_id, bit_count) != (old_build_id, old_count):
             raise ValueError("bitmap layout changed during this campaign")
     else:
         covered = 0
     new_bits = current & ~covered
     combined = covered | current
-    args.state.parent.mkdir(parents=True, exist_ok=True)
-    with lzma.open(args.state, "wb") as stream:
-        stream.write(HEADER.pack(magic, build_id, bit_count))
-        stream.write(combined.to_bytes((bit_count + 7) // 8, "big"))
-    print(f"{bin(new_bits).count('1')} {bin(combined).count('1')}")
+    write_raw_bitmap(args.state, build_id, bit_count, combined)
+    print(f"{new_bits.bit_count()} {combined.bit_count()}")
 
 
 def main():

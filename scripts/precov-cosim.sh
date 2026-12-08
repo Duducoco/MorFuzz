@@ -29,10 +29,7 @@ g++ -std=c++17 -D_GLIBCXX_USE_CXX11_ABI=0 \
     exit 1
 }
 
-export PRECOV_REAL_VCS
-PRECOV_REAL_VCS=$(command -v "${VCS:-vcs}")
-export PRECOV_MONITOR=$adapters/monitor.sv
-export VCS=$adapters/vcs
+export PYTHONDONTWRITEBYTECODE=1
 
 run_case() (
     dut=$1
@@ -58,7 +55,7 @@ run_case() (
             fi
             ;;
     esac
-    export PRECOV_BIND=$adapters/$adapter.sv
+    export PRECOV_EXTRA_VCS_FILES="$adapters/monitor.sv $adapters/$adapter.sv"
     run_root=$output/$dut
     mkdir -- "$run_root"
     fixture=$run_root/fixture.S
@@ -71,7 +68,7 @@ run_case() (
     ' "$adapters/$adapter.S" > "$fixture"
     runner=$workspace/dv/vcs/$dut/run.sh
     timeout --kill-after=10s "${PRECOV_COSIM_BUILD_TIMEOUT:-600}s" \
-        env PATH="$adapters:$PATH" bash "$runner" build "$run_root/build"
+        bash "$runner" build "$run_root/build"
     timeout --kill-after=10s "${PRECOV_COSIM_RUN_TIMEOUT:-120}s" \
         bash "$runner" run "$run_root/build" precov_fixed "$fixture" "$run_root/run"
 
